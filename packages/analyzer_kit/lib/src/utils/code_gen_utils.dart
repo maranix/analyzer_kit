@@ -40,7 +40,7 @@ String generateCopyWithMethod(
     if (field.isPositional) {
       positionalArgs.add(argExpr);
     } else {
-      namedArgs[field.name] = argExpr;
+      namedArgs[field.constructorParamName ?? field.name] = argExpr;
     }
   }
 
@@ -322,7 +322,8 @@ String generateDeserializeMethod(
       .map((f) {
         final key = renameField(f.name, fieldRename);
         final expr = _deserializeExpression(f, "map['$key']");
-        return f.isPositional ? expr : '${f.name}: $expr';
+        final ctorArgName = f.constructorParamName ?? f.name;
+        return f.isPositional ? expr : '$ctorArgName: $expr';
       })
       .join(',\n');
 

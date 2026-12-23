@@ -15,8 +15,10 @@ import 'package:analyzer/error/error.dart' show DiagnosticCode;
 import 'package:analyzer_kit/src/constants.dart';
 import 'package:analyzer_kit/src/enums.dart';
 import 'package:analyzer_kit/src/fixes/add_composite_methods.dart';
+import 'package:analyzer_kit/src/fixes/add_copy_with_method.dart';
 import 'package:analyzer_kit/src/fixes/add_deserialize_method.dart';
 import 'package:analyzer_kit/src/fixes/add_serialize_method.dart';
+import 'package:analyzer_kit/src/fixes/override_equality_methods.dart';
 import 'package:analyzer_kit/src/fixes/override_to_string_method.dart';
 import 'package:analyzer_kit/src/rules/analyzer_kit_rule.dart';
 import 'package:analyzer_kit/src/utils/utils.dart';
@@ -922,4 +924,291 @@ class EnvConfig {
       );
     },
   );
+
+  test('issue #22: excludes non-declaring primary constructor param and preserves private body field', () async {
+    final unitResult = await resolveCode('issue_22.dart', '''
+import 'package:analyzer_kit_annotation/analyzer_kit_annotation.dart';
+
+enum TimeFormat { standard, military }
+enum ClockTickSchedule { second, minute }
+
+@copyWith
+@overrideToString
+@overrideEquality
+@serialize
+final class ClockState({
+  DateTime? time,
+  final TimeFormat timeFormat = .standard,
+  final ClockTickSchedule tickSchedule = .minute,
+}) {
+  this : _time = time ?? DateTime.now();
+
+  final DateTime _time;
+
+  ClockState copyWith({
+    DateTime? time,
+    TimeFormat? timeFormat,
+    ClockTickSchedule? tickSchedule,
+  }) => ClockState(
+    time: time ?? this._time,
+    timeFormat: timeFormat ?? this.timeFormat,
+    tickSchedule: tickSchedule ?? this.tickSchedule,
+  );
+}
+
+@copyWith
+@overrideToString
+@overrideEquality
+final class DeclaringFinalClockState({
+  final DateTime? time,
+  final TimeFormat timeFormat = .standard,
+});
+
+@copyWith
+@overrideToString
+@overrideEquality
+final class DeclaringVarClockState({
+  var DateTime? time,
+  final TimeFormat timeFormat = .standard,
+});
+''');
+
+    final classes = unitResult.unit.declarations
+        .whereType<ClassDeclaration>()
+        .toList();
+    final clockState = classes.firstWhere(
+      (c) => c.namePart.typeName.lexeme == 'ClockState',
+    );
+    final fields = extractGeneratableFields(clockState);
+
+    expect(fields.map((f) => f.name), ['timeFormat', 'tickSchedule', '_time']);
+    final privateTime = fields.firstWhere((f) => f.name == '_time');
+    expect(privateTime.isPrivate, isTrue);
+    expect(privateTime.isConstructorParam, isFalse);
+
+    final existingCopyWith = findMethodDeclaration(clockState, 'copyWith')!;
+    final sync = checkCopyWithSync(
+      existingCopyWith,
+      fieldsForFeature(fields, FeatureAnnotation.copyWith),
+    );
+    expect(sync.isInSync, isFalse);
+    expect(sync.extraFields, ['time']);
+
+    final libraryResult = await unitResult.session.getResolvedLibraryByElement(
+      unitResult.libraryElement,
+    ) as ResolvedLibraryResult;
+    final context = CorrectionProducerContext.createResolved(
+      libraryResult: libraryResult,
+      unitResult: unitResult,
+      selectionOffset: clockState.offset,
+    );
+
+    final copyBuilder = ChangeBuilder(session: unitResult.session);
+    await AddCopyWithMethod(context: context).compute(copyBuilder);
+    final copyCode = copyBuilder.sourceChange.edits.single.edits
+        .map((e) => e.replacement)
+        .join('\n');
+    expect(copyCode, isNot(contains('DateTime? time')));
+    expect(copyCode, isNot(contains('_time')));
+
+    final toStringBuilder = ChangeBuilder(session: unitResult.session);
+    await OverrideToStringMethod(context: context).compute(toStringBuilder);
+    final toStringCode = toStringBuilder.sourceChange.edits.single.edits
+        .map((e) => e.replacement)
+        .join('\n');
+    expect(toStringCode, contains('_time: \$_time'));
+    expect(toStringCode, isNot(contains('time: \$time')));
+
+    final eqBuilder = ChangeBuilder(session: unitResult.session);
+    await OverrideEqualityMethods(context: context).compute(eqBuilder);
+    final eqCode = eqBuilder.sourceChange.edits.single.edits
+        .map((e) => e.replacement)
+        .join('\n');
+    expect(eqCode, contains('other._time == _time'));
+    expect(eqCode, isNot(contains('other.time == time')));
+
+    final serBuilder = ChangeBuilder(session: unitResult.session);
+    await AddSerializeMethod(context: context).compute(serBuilder);
+    final serCode = serBuilder.sourceChange.edits.single.edits
+        .map((e) => e.replacement)
+        .join('\n');
+    expect(serCode, contains("'_time': _time.toIso8601String()"));
+
+    // Declaring final/var primary constructor params are class fields.
+    for (final name in ['DeclaringFinalClockState', 'DeclaringVarClockState']) {
+      final cls = classes.firstWhere((c) => c.namePart.typeName.lexeme == name);
+      final clsFields = extractGeneratableFields(cls);
+      expect(clsFields.map((f) => f.name), ['time', 'timeFormat']);
+      expect(clsFields.first.isConstructorParam, isTrue);
+    }
+  });
+
+  test('issue #23: includes public body field initialized from non-declaring constructor param in copyWith and fromMap', () async {
+    final unitResult = await resolveCode('issue_23.dart', '''
+import 'package:analyzer_kit_annotation/analyzer_kit_annotation.dart';
+
+enum TimeFormat { standard, military }
+enum ClockTickSchedule { second, minute }
+
+@copyWith
+@overrideToString
+@overrideEquality
+@serialize
+@deserialize
+final class ClockState({
+  DateTime? initial,
+  final TimeFormat timeFormat = .standard,
+  final ClockTickSchedule tickSchedule = .minute,
+}) {
+  this : time = initial ?? DateTime.now();
+
+  final DateTime time;
+
+  ClockState copyWith({
+    TimeFormat? timeFormat,
+    ClockTickSchedule? tickSchedule,
+  }) => ClockState(
+    timeFormat: timeFormat ?? this.timeFormat,
+    tickSchedule: tickSchedule ?? this.tickSchedule,
+  );
+}
+
+@copyWith
+@deserialize
+final class PositionalClockState(DateTime? initial) {
+  this : time = initial ?? DateTime.now();
+
+  final DateTime time;
+}
+
+@copyWith
+@deserialize
+class TraditionalClockState {
+  TraditionalClockState({DateTime? initial})
+    : time = initial ?? DateTime.now();
+
+  final DateTime time;
+}
+''');
+
+    final classes = unitResult.unit.declarations
+        .whereType<ClassDeclaration>()
+        .toList();
+    final clockState = classes.firstWhere(
+      (c) => c.namePart.typeName.lexeme == 'ClockState',
+    );
+    final fields = extractGeneratableFields(clockState);
+
+    expect(fields.map((f) => f.name), ['timeFormat', 'tickSchedule', 'time']);
+    final timeField = fields.firstWhere((f) => f.name == 'time');
+    expect(timeField.isPublic, isTrue);
+    expect(timeField.isConstructorParam, isTrue);
+    expect(timeField.constructorParamName, 'initial');
+
+    // Existing copyWith missing `time` is detected as out of sync.
+    final existingCopyWith = findMethodDeclaration(clockState, 'copyWith')!;
+    final sync = checkCopyWithSync(
+      existingCopyWith,
+      fieldsForFeature(fields, FeatureAnnotation.copyWith),
+    );
+    expect(sync.isInSync, isFalse);
+    expect(sync.missingFields, ['time']);
+
+    final libraryResult = await unitResult.session.getResolvedLibraryByElement(
+      unitResult.libraryElement,
+    ) as ResolvedLibraryResult;
+    final context = CorrectionProducerContext.createResolved(
+      libraryResult: libraryResult,
+      unitResult: unitResult,
+      selectionOffset: clockState.offset,
+    );
+
+    final copyBuilder = ChangeBuilder(session: unitResult.session);
+    await AddCopyWithMethod(context: context).compute(copyBuilder);
+    final copyCode = copyBuilder.sourceChange.edits.single.edits
+        .map((e) => e.replacement)
+        .join('\n');
+    expect(copyCode, contains('DateTime? time'));
+    expect(copyCode, contains('initial: time ?? this.time'));
+    expect(copyCode, isNot(contains('time: time ?? this.time')));
+
+    final deserBuilder = ChangeBuilder(session: unitResult.session);
+    await AddDeserializeMethod(context: context).compute(deserBuilder);
+    final deserCode = deserBuilder.sourceChange.edits.single.edits
+        .map((e) => e.replacement)
+        .join('\n');
+    expect(
+      deserCode,
+      contains("initial: DateTime.parse(map['time'] as String)"),
+    );
+
+    // Positional non-declaring primary constructor parameter.
+    final posCls = classes.firstWhere(
+      (c) => c.namePart.typeName.lexeme == 'PositionalClockState',
+    );
+    final posFields = extractGeneratableFields(posCls);
+    final posTime = posFields.single;
+    expect(posTime.name, 'time');
+    expect(posTime.isConstructorParam, isTrue);
+    expect(posTime.isPositional, isTrue);
+    expect(posTime.constructorParamName, 'initial');
+
+    final posCopy = generateCopyWithMethod('PositionalClockState', posFields);
+    expect(posCopy, contains('PositionalClockState(time ?? this.time)'));
+
+    // Traditional (non-primary) constructor initializer list.
+    final tradCls = classes.firstWhere(
+      (c) => c.namePart.typeName.lexeme == 'TraditionalClockState',
+    );
+    final tradFields = extractGeneratableFields(tradCls);
+    final tradTime = tradFields.single;
+    expect(tradTime.name, 'time');
+    expect(tradTime.isConstructorParam, isTrue);
+    expect(tradTime.isPositional, isFalse);
+    expect(tradTime.constructorParamName, 'initial');
+
+    final tradCopy = generateCopyWithMethod(
+      'TraditionalClockState',
+      tradFields,
+    );
+    expect(tradCopy, contains('initial: time ?? this.time'));
+  });
+
+  test('skips initializer mapping for incompatible types, multi-param, zero-param, and shared-param fields', () async {
+    final unitResult = await resolveCode('initializer_edge_cases.dart', '''
+import 'package:analyzer_kit_annotation/analyzer_kit_annotation.dart';
+
+@copyWith
+final class EdgeCases({
+  int? count,
+  String? first,
+  String? last,
+  String? shared,
+}) {
+  this : label = count?.toString() ?? '',
+         fullName = '\$first \$last',
+         createdAt = DateTime.now(),
+         aliasA = shared ?? '',
+         aliasB = shared ?? '';
+
+  final String label;
+  final String fullName;
+  final DateTime createdAt;
+  final String aliasA;
+  final String aliasB;
+}
+''');
+
+    final cls = unitResult.unit.declarations
+        .whereType<ClassDeclaration>()
+        .single;
+    final fields = extractGeneratableFields(cls);
+    for (final f in fields) {
+      expect(
+        f.isConstructorParam,
+        isFalse,
+        reason: '${f.name} should not be mapped to a constructor param',
+      );
+    }
+  });
 }
