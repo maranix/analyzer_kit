@@ -942,4 +942,63 @@ void main() {
       expect(fromMap, contains("apiSecret: map['api-secret'] as String"));
     });
   });
+
+  group('constructorParamName in copyWith and deserialize', () {
+    test('uses constructorParamName for named arguments and keeps field name for parameter and map key', () {
+      const fields = [
+        ClassField(
+          name: 'time',
+          type: 'DateTime',
+          typeKind: FieldTypeKind.dateTime,
+          constructorParamName: 'initial',
+        ),
+        ClassField(name: 'label', type: 'String'),
+      ];
+
+      final copyWith = _norm(generateCopyWithMethod('ClockState', fields));
+      expect(copyWith, contains('DateTime? time'));
+      expect(copyWith, contains('initial: time ?? this.time'));
+      expect(copyWith, contains('label: label ?? this.label'));
+
+      final fromMap = _norm(
+        generateDeserializeMethod(
+          'ClockState',
+          'fromMap',
+          fields,
+          fieldRename: FieldRename.snake,
+        ),
+      );
+      expect(
+        fromMap,
+        contains("initial: DateTime.parse(map['time'] as String)"),
+      );
+      expect(fromMap, contains("label: map['label'] as String"));
+    });
+
+    test('passes positional arguments without label even when constructorParamName is set', () {
+      const fields = [
+        ClassField(
+          name: 'time',
+          type: 'DateTime',
+          typeKind: FieldTypeKind.dateTime,
+          isPositional: true,
+          constructorParamName: 'initial',
+        ),
+      ];
+
+      final copyWith = _norm(generateCopyWithMethod('PosClock', fields));
+      expect(copyWith, contains('DateTime? time'));
+      expect(copyWith, contains('PosClock(time ?? this.time)'));
+      expect(copyWith, isNot(contains('initial:')));
+
+      final fromMap = _norm(
+        generateDeserializeMethod('PosClock', 'fromMap', fields),
+      );
+      expect(
+        fromMap,
+        contains("PosClock(DateTime.parse(map['time'] as String))"),
+      );
+      expect(fromMap, isNot(contains('initial:')));
+    });
+  });
 }

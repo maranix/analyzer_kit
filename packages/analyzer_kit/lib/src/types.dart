@@ -51,6 +51,7 @@ final class ClassField {
     this.isPrivate = false,
     this.isPositional = false,
     this.isConstructorParam = true,
+    this.constructorParamName,
     this.typeKind,
     this.typeArguments = const [],
     this.serializeMethodName,
@@ -77,6 +78,10 @@ final class ClassField {
   /// Whether this field is accepted by the target constructor (and should be
   /// included in `copyWith` and `fromMap` constructor calls).
   final bool isConstructorParam;
+
+  /// Name of the constructor parameter that initializes this field, when it
+  /// differs from [name] (e.g. `this : time = initial ?? DateTime.now();`).
+  final String? constructorParamName;
 
   /// Resolved semantic kind of [type], or `null` when constructed without AST
   /// type resolution (in which case getters fall back to parsing [type]).
@@ -243,6 +248,7 @@ final class ClassField {
   ClassField copyWithConstructorInfo({
     bool? isPositional,
     bool? isConstructorParam,
+    String? constructorParamName,
   }) => ClassField(
     name: name,
     type: type,
@@ -258,6 +264,7 @@ final class ClassField {
     isPrivate: isPrivate,
     isPositional: isPositional ?? this.isPositional,
     isConstructorParam: isConstructorParam ?? this.isConstructorParam,
+    constructorParamName: constructorParamName ?? this.constructorParamName,
     typeKind: typeKind,
     typeArguments: typeArguments,
     serializeMethodName: serializeMethodName,

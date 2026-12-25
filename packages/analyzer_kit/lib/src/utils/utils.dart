@@ -6,6 +6,8 @@ import 'package:analyzer/dart/ast/ast.dart'
         ClassDeclaration,
         ClassMember,
         ConstructorDeclaration,
+        ConstructorFieldInitializer,
+        ConstructorInitializer,
         DotShorthandConstructorInvocation,
         DotShorthandInvocation,
         DotShorthandPropertyAccess,
@@ -23,7 +25,9 @@ import 'package:analyzer/dart/ast/ast.dart'
         MethodInvocation,
         NamedArgument,
         PrefixedIdentifier,
+        PrimaryConstructorBody,
         PrimaryConstructorDeclaration,
+        PropertyAccess,
         SimpleIdentifier,
         SimpleStringLiteral,
         StringLiteral,
@@ -31,6 +35,8 @@ import 'package:analyzer/dart/ast/ast.dart'
 import 'package:analyzer/dart/ast/ast.dart' as ast show Expression;
 import 'package:analyzer/dart/ast/visitor.dart' show RecursiveAstVisitor;
 import 'package:analyzer/dart/constant/value.dart' show DartObject;
+import 'package:analyzer/dart/element/element.dart' show FormalParameterElement;
+import 'package:analyzer/dart/element/type.dart' show DartType;
 import 'package:analyzer_kit/src/enums.dart';
 import 'package:analyzer_kit/src/types.dart';
 import 'package:code_builder/code_builder.dart';
@@ -50,6 +56,8 @@ part 'sync_utils.dart';
 /// constructor when present.
 List<ClassField> extractGeneratableFields(ClassDeclaration declaration) {
   final ctorParamPositional = <String, bool>{};
+  final ctorParamTypes = <String, DartType?>{};
+  final ctorInitializers = <ConstructorInitializer>[];
   var hasExplicitCtor = false;
 
   if (declaration.namePart case final PrimaryConstructorDeclaration primary) {
@@ -58,6 +66,13 @@ List<ClassField> extractGeneratableFields(ClassDeclaration declaration) {
       final name = param.name?.lexeme;
       if (name != null) {
         ctorParamPositional[name] = param.isPositional;
+        ctorParamTypes[name] = param.declaredFragment?.element.type;
+      }
+    }
+    for (final member in declaration.body.members) {
+      if (member is PrimaryConstructorBody) {
+        ctorInitializers.addAll(member.initializers);
+        break;
       }
     }
   } else {
@@ -70,8 +85,10 @@ List<ClassField> extractGeneratableFields(ClassDeclaration declaration) {
           final name = param.name?.lexeme;
           if (name != null) {
             ctorParamPositional[name] = param.isPositional;
+            ctorParamTypes[name] = param.declaredFragment?.element.type;
           }
         }
+        ctorInitializers.addAll(member.initializers);
         break;
       }
     }
@@ -91,27 +108,86 @@ List<ClassField> extractGeneratableFields(ClassDeclaration declaration) {
     }
   }
 
+  final bodyFields = <ClassField>[];
+  final bodyFieldTypes = <String, DartType?>{};
   for (final member in declaration.body.members) {
     if (member is FieldDeclaration) {
+      final dartType = member.fields.type?.type;
       for (final rawField in ClassField.fromFieldDeclarationAll(member)) {
         if (rawField.isGeneratable && seenNames.add(rawField.name)) {
-          final field = hasExplicitCtor
-              ? rawField.copyWithConstructorInfo(
-                  isPositional:
-                      ctorParamPositional[rawField.name] ??
-                      rawField.isPositional,
-                  isConstructorParam: ctorParamPositional.containsKey(
-                    rawField.name,
-                  ),
-                )
-              : rawField;
-          fields.add(field);
+          bodyFields.add(rawField);
+          bodyFieldTypes[rawField.name] = dartType;
         }
       }
     }
   }
 
   final classEl = declaration.declaredFragment?.element;
+  final typeSystem = classEl?.library.typeSystem;
+  final bodyFieldNames = {for (final f in bodyFields) f.name};
+  final unboundCtorParams = {
+    for (final name in ctorParamPositional.keys)
+      if (!seenNames.contains(name) && !bodyFieldNames.contains(name)) name,
+  };
+  final candidateFieldToParam = <String, String>{};
+  final paramUseCount = <String, int>{};
+
+  if (hasExplicitCtor &&
+      ctorInitializers.isNotEmpty &&
+      unboundCtorParams.isNotEmpty) {
+    for (final init in ctorInitializers) {
+      if (init is! ConstructorFieldInitializer) continue;
+      final fieldName = init.fieldName.name;
+      if (fieldName.startsWith('_') ||
+          !bodyFieldNames.contains(fieldName) ||
+          ctorParamPositional.containsKey(fieldName)) {
+        continue;
+      }
+      final collector = _InitializerParamCollector(unboundCtorParams);
+      init.expression.accept(collector);
+      if (collector.matchedParams.length != 1) continue;
+
+      final paramName = collector.matchedParams.single;
+      final fieldType = bodyFieldTypes[fieldName];
+      final paramType = ctorParamTypes[paramName];
+      if (typeSystem != null &&
+          fieldType != null &&
+          paramType != null &&
+          !typeSystem.isSubtypeOf(fieldType, paramType)) {
+        continue;
+      }
+      candidateFieldToParam[fieldName] = paramName;
+      paramUseCount[paramName] = (paramUseCount[paramName] ?? 0) + 1;
+    }
+  }
+
+  for (final rawField in bodyFields) {
+    if (!hasExplicitCtor) {
+      fields.add(rawField);
+      continue;
+    }
+    if (ctorParamPositional.containsKey(rawField.name)) {
+      fields.add(
+        rawField.copyWithConstructorInfo(
+          isPositional: ctorParamPositional[rawField.name]!,
+          isConstructorParam: true,
+        ),
+      );
+      continue;
+    }
+    final mappedParam = candidateFieldToParam[rawField.name];
+    if (mappedParam != null && paramUseCount[mappedParam] == 1) {
+      fields.add(
+        rawField.copyWithConstructorInfo(
+          isPositional: ctorParamPositional[mappedParam]!,
+          isConstructorParam: true,
+          constructorParamName: mappedParam,
+        ),
+      );
+    } else {
+      fields.add(rawField.copyWithConstructorInfo(isConstructorParam: false));
+    }
+  }
   if (classEl != null) {
     for (final supertype in classEl.allSupertypes) {
       if (supertype.element.library.isDartCore) continue;
@@ -519,4 +595,29 @@ String? _extractMethodNameFromExpression(Object expression) {
     return null;
   }
   return ctorName;
+}
+
+final class _InitializerParamCollector extends RecursiveAstVisitor<void> {
+  _InitializerParamCollector(this.candidateParams);
+
+  final Set<String> candidateParams;
+  final Set<String> matchedParams = {};
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    if (!node.inDeclarationContext() && candidateParams.contains(node.name)) {
+      final parent = node.parent;
+      final isNonReference =
+          (parent is PrefixedIdentifier && parent.identifier == node) ||
+          (parent is PropertyAccess && parent.propertyName == node) ||
+          (parent is MethodInvocation && parent.methodName == node);
+      if (!isNonReference) {
+        final element = node.element;
+        if (element == null || element is FormalParameterElement) {
+          matchedParams.add(node.name);
+        }
+      }
+    }
+    super.visitSimpleIdentifier(node);
+  }
 }
