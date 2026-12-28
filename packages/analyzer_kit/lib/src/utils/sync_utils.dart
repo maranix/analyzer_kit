@@ -123,9 +123,20 @@ FieldSyncResult checkEqualitySync(
         f.name,
   }.toList();
 
+  // Explicit getters are computed members, not backing fields. References
+  // to them in custom equality methods are valid even when they are not
+  // among the fields considered for generation.
+  final declaration = equalsMethod.thisOrAncestorOfType<ClassDeclaration>();
+  final computedGetters = {
+    for (final member in declaration?.body.members ?? const <ClassMember>[])
+      if (member is MethodDeclaration && member.isGetter && !member.isStatic)
+        member.name.lexeme,
+  };
   final extra = <String>[
     for (final otherField in equalsCollector.otherFields)
-      if (!fieldSet.contains(otherField)) otherField,
+      if (!fieldSet.contains(otherField) &&
+          !computedGetters.contains(otherField))
+        otherField,
   ];
 
   final driftReasons = <String>[];
