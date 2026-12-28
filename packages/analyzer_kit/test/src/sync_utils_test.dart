@@ -40,6 +40,54 @@ final class Point.new(final int x);
   });
 
   group('Out-of-sync field detection', () {
+    test(
+      'checkEqualitySync does not treat computed getters as extra fields',
+      () {
+        final cls = _parseClass('''
+final class const StorageKey<T extends Object>(final String key) {
+  Type get _valueType => T;
+
+  @override
+  int get hashCode => Object.hash(key.hashCode, _valueType);
+
+  @override
+  bool operator ==(Object other) =>
+      other is StorageKey<T> && other._valueType == _valueType && other.key == key;
+}
+''');
+        final sync = checkEqualitySync(
+          findMethodDeclaration(cls, '==')!,
+          findMethodDeclaration(cls, 'hashCode')!,
+          extractGeneratableFields(cls),
+          className: 'StorageKey',
+          typeArguments: '<T>',
+        );
+        expect(sync.isInSync, isTrue);
+      },
+    );
+
+    test('checkEqualitySync still detects references to removed fields', () {
+      final cls = _parseClass('''
+class User {
+  User(this.name);
+  final String name;
+
+  @override
+  int get hashCode => name.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      other is User && other.name == name && other.removedAge == 0;
+}
+''');
+      final sync = checkEqualitySync(
+        findMethodDeclaration(cls, '==')!,
+        findMethodDeclaration(cls, 'hashCode')!,
+        extractGeneratableFields(cls),
+      );
+      expect(sync.extraFields, ['removedAge']);
+    });
+
     test('isCopyWithInSync detects missing field parameter', () {
       final cls = _parseClass('''
 class User {
